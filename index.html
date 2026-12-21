@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>유튜브 → MP3 / MP4</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1f; --muted:#6b6b70; --accent:#e5484d; --line:#e4e2dd; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+         background:var(--bg); color:var(--ink); }
+  main { max-width:760px; margin:40px auto; padding:0 20px; }
+  h1 { font-size:26px; margin:0 0 6px; }
+  p.sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:18px; }
+  form { display:flex; gap:10px; }
+  input[type=text] { flex:1; padding:12px 14px; font-size:16px; border:1px solid var(--line); border-radius:10px; }
+  input[type=text]:focus { outline:2px solid var(--accent); border-color:transparent; }
+  button { padding:12px 18px; font-size:15px; font-weight:600; border:0; border-radius:10px; cursor:pointer;
+           background:var(--ink); color:#fff; }
+  button.primary { background:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  .player { position:relative; padding-top:56.25%; border-radius:10px; overflow:hidden; background:#000; }
+  .player iframe { position:absolute; inset:0; width:100%; height:100%; border:0; }
+  .meta { margin:14px 0 4px; font-weight:600; }
+  .meta small { display:block; font-weight:400; color:var(--muted); margin-top:2px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+  select { padding:11px; border:1px solid var(--line); border-radius:10px; font-size:15px; }
+  .bar { height:8px; background:var(--line); border-radius:99px; overflow:hidden; margin-top:14px; }
+  .bar > i { display:block; height:100%; width:0; background:var(--accent); transition:width .3s; }
+  .status { color:var(--muted); font-size:14px; margin-top:8px; }
+  .error { color:var(--accent); }
+  audio, video { width:100%; margin-top:14px; border-radius:10px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .seg label { padding:11px 16px; cursor:pointer; font-weight:600; font-size:15px; }
+  .seg input { display:none; }
+  .seg label:has(input:checked) { background:var(--ink); color:#fff; }
+  a.dl { display:inline-block; margin-top:12px; padding:12px 18px; background:var(--ink); color:#fff;
+         border-radius:10px; text-decoration:none; font-weight:600; }
+  .hidden { display:none; }
+  .warn { background:#fff4e5; border-color:#f3d6a6; }
+</style>
+</head>
+<body>
+<main>
+  <h1>유튜브 → 영상 보기 & MP3 / MP4 추출</h1>
+  <p class="sub">유튜브 주소를 붙여넣으면 영상을 바로 재생하고, MP3(오디오) 또는 MP4(영상) 파일로 저장할 수 있습니다.</p>
+
+  {% if not ffmpeg_ok %}
+  <div class="card warn">⚠ ffmpeg를 찾지 못해 MP3 변환과 MP4 합치기가 안 됩니다. <code>pip install imageio-ffmpeg</code> 후 다시 실행하세요.</div>
+  {% endif %}
+
+  <div class="card">
+    <form id="form">
+      <input id="url" type="text" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" required>
+      <button type="submit">불러오기</button>
+    </form>
+    <div id="formErr" class="status error"></div>
+  </div>
+
+  <div id="videoCard" class="card hidden">
+    <div class="player"><iframe id="frame" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe></div>
+    <div class="meta" id="meta"></div>
+    <div class="row">
+      <div class="seg">
+        <label><input type="radio" name="fmt" value="mp3" checked><span>MP3</span></label>
+        <label><input type="radio" name="fmt" value="mp4"><span>MP4</span></label>
+      </div>
+      <select id="quality"></select>
+      <button id="extract" class="primary">MP3 추출</button>
+    </div>
+    <div id="progressBox" class="hidden">
+      <div class="bar"><i id="barFill"></i></div>
+      <div class="status" id="status"></div>
+    </div>
+    <div id="result" class="hidden">
+      <audio id="audio" controls class="hidden"></audio>
+      <video id="video" controls class="hidden"></video>
+      <a id="dl" class="dl" href="#">⬇ 다운로드</a>
+    </div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let currentUrl = "", pollTimer = null;
+
+function fmtTime(s) {
+  if (!s) return "";
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
+}
+const QUALITY = {
+  mp3: [[128, "128 kbps"], [192, "192 kbps"], [256, "256 kbps"], [320, "320 kbps"]],
+  mp4: [[360, "360p"], [480, "480p"], [720, "720p (HD)"], [1080, "1080p (FHD)"], [1440, "1440p"], [2160, "2160p (4K)"]],
+};
+const DEFAULT_Q = { mp3: 192, mp4: 720 };
+const curFmt = () => document.querySelector("input[name=fmt]:checked").value;
+function setFormat() {
+  const f = curFmt();
+  $("quality").innerHTML = QUALITY[f].map(([v, t]) =>
+    `<option value="${v}"${v === DEFAULT_Q[f] ? " selected" : ""}>${t}</option>`).join("");
+  $("extract").textContent = f.toUpperCase() + " 추출";
+}
+document.querySelectorAll("input[name=fmt]").forEach(r => r.addEventListener("change", setFormat));
+setFormat();
+
+function fmtSize(b) { return (b / 1024 / 1024).toFixed(1) + " MB"; }
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || "요청 실패");
+  return j;
+}
+
+$("form").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("formErr").textContent = "";
+  const url = $("url").value.trim();
+  const btn = e.submitter; btn.disabled = true;
+  try {
+    const info = await post("/api/info", { url });
+    currentUrl = url;
+    $("frame").src = `https://www.youtube-nocookie.com/embed/${info.id}?autoplay=1&rel=0`;
+    $("meta").innerHTML = "";
+    const t = document.createElement("span");
+    t.textContent = info.title || "영상 ID: " + info.id;
+    $("meta").appendChild(t);
+    if (info.channel || info.duration) {
+      const s = document.createElement("small");
+      s.textContent = [info.channel, fmtTime(info.duration)].filter(Boolean).join(" · ");
+      $("meta").appendChild(s);
+    }
+    $("videoCard").classList.remove("hidden");
+    $("progressBox").classList.add("hidden");
+    $("result").classList.add("hidden");
+    $("extract").disabled = false;
+  } catch (err) {
+    $("formErr").textContent = err.message;
+  } finally { btn.disabled = false; }
+});
+
+$("extract").addEventListener("click", async () => {
+  $("extract").disabled = true;
+  $("result").classList.add("hidden");
+  $("progressBox").classList.remove("hidden");
+  $("status").className = "status";
+  $("status").textContent = "준비 중…";
+  $("barFill").style.width = "0";
+  try {
+    const { job_id } = await post("/api/extract", { url: currentUrl, format: curFmt(), quality: +$("quality").value });
+    clearInterval(pollTimer);
+    pollTimer = setInterval(() => poll(job_id), 800);
+  } catch (err) {
+    $("status").className = "status error";
+    $("status").textContent = err.message;
+    $("extract").disabled = false;
+  }
+});
+
+async function poll(id) {
+  const j = await (await fetch(`/api/status/${id}`)).json();
+  $("barFill").style.width = j.progress + "%";
+  $("status").textContent = `${j.stage} · ${Math.round(j.progress)}%`;
+  if (j.status === "done") {
+    clearInterval(pollTimer);
+    $("status").textContent = `완료 · ${j.title} (${fmtSize(j.size)})`;
+    const isVideo = j.format === "mp4";
+    const player = isVideo ? $("video") : $("audio");
+    const other = isVideo ? $("audio") : $("video");
+    other.pause(); other.removeAttribute("src"); other.classList.add("hidden");
+    player.src = `/download/${id}?play=1`;
+    player.classList.remove("hidden");
+    $("dl").href = `/download/${id}`;
+    $("dl").textContent = `⬇ ${j.format.toUpperCase()} 다운로드`;
+    $("result").classList.remove("hidden");
+    $("extract").disabled = false;
+  } else if (j.status === "error") {
+    clearInterval(pollTimer);
+    $("status").className = "status error";
+    $("status").textContent = "실패: " + j.error;
+    $("extract").disabled = false;
+  }
+}
+</script>
+</body>
+</html>
