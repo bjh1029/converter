@@ -1,4 +1,0 @@
-streamlit>=1.30
-yt-dlp[default]
-deno
-imageio-ffmpeg
